@@ -12,17 +12,19 @@
 
 #include "push_swap.h"
 
-static void	append_tokens(char **args, t_stack **stack_a)
+static int	append_tokens(char **args, t_stack **stack_a)
 {
 	int	j;
 
 	j = 0;
 	while (args[j] != NULL)
 	{
-		if (!parser_is_flag(args[j]))
-			stack_append(stack_a, ft_atol(args[j]));
+		if (!parser_is_flag(args[j])
+			&& !stack_append(stack_a, ft_atol(args[j])))
+			return (0);
 		j++;
 	}
+	return (1);
 }
 
 void	stack_init(int argc, char **argv, t_stack **stack_a, t_strategy *opt)
@@ -34,7 +36,8 @@ void	stack_init(int argc, char **argv, t_stack **stack_a, t_strategy *opt)
 	while (i < argc)
 	{
 		args = parser_parse_args(argv[i], *stack_a, opt);
-		append_tokens(args, stack_a);
+		if (!append_tokens(args, stack_a))
+			parser_error_exit(args, *stack_a);
 		parser_free(args);
 		i++;
 	}

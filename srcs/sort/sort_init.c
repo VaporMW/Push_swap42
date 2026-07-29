@@ -15,7 +15,7 @@
 void	sort_init(t_strategy *opt)
 {
 	opt->is_bench = 0;
-	opt->count_only = 0;
+	opt->is_checker = 0;
 	opt->sort_mode = "adaptive";
 	opt->disorder_pct = 0;
 	opt->sa = 0;

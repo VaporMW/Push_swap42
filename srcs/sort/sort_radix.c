@@ -53,12 +53,14 @@ void	sort_radix(t_stack **a, t_stack **b, t_strategy *opt)
 	int	bit;
 
 	size = stack_size(*a);
-	if (size <= 1 || stack_is_sorted(*a))
+	if (size <= 5)
+	{
+		sort_small(a, b, opt);
 		return ;
-	stack_assign_index(*a);
+	}
 	bits = count_bits(size);
 	bit = 0;
-	while (bit < bits)
+	while (bit < bits && !stack_is_sorted(*a))
 	{
 		radix_pass(a, b, bit, opt);
 		bit++;

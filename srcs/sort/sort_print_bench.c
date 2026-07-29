@@ -12,25 +12,28 @@
 
 #include "push_swap.h"
 
+static void	print_adaptive_name(t_strategy *opt)
+{
+	ft_putstr_fd("Adaptive / ", 2);
+	if (opt->disorder_pct < 0.20)
+		ft_putstr_fd("run insertion / O(n^2)\n", 2);
+	else if (opt->disorder_pct < 0.50)
+		ft_putstr_fd("chunk insertion / O(n*sqrt(n))\n", 2);
+	else
+		ft_putstr_fd("cost driven insertion / O(n log n)\n", 2);
+}
+
 static void	print_strategy_name(t_strategy *opt)
 {
 	ft_putstr_fd("[bench] strategy: ", 2);
 	if (ft_strncmp(opt->sort_mode, "simple", 7) == 0)
-		ft_putstr_fd("Simple / O(n^2)\n", 2);
+		ft_putstr_fd("Simple / run insertion / O(n^2)\n", 2);
 	else if (ft_strncmp(opt->sort_mode, "medium", 7) == 0)
-		ft_putstr_fd("Medium / O(n*sqrt(n))\n", 2);
-	else if (ft_strncmp(opt->sort_mode, "complex", 7) == 0)
-		ft_putstr_fd("Complex / O(n log n)\n", 2);
-	else if (ft_strncmp(opt->sort_mode, "adaptive", 7) == 0)
-	{
-		ft_putstr_fd("Adaptive / ", 2);
-		if (opt->disorder_pct < 0.20)
-			ft_putstr_fd("O(n^2)\n", 2);
-		else if (opt->disorder_pct < 0.50)
-			ft_putstr_fd("O(n*sqrt(n))\n", 2);
-		else
-			ft_putstr_fd("O(n log n)\n", 2);
-	}
+		ft_putstr_fd("Medium / chunk insertion / O(n*sqrt(n))\n", 2);
+	else if (ft_strncmp(opt->sort_mode, "complex", 8) == 0)
+		ft_putstr_fd("Complex / binary radix / O(n log n)\n", 2);
+	else
+		print_adaptive_name(opt);
 }
 
 static void	print_ops_details(t_strategy *opt)

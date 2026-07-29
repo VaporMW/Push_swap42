@@ -1,30 +1,25 @@
 /* ************************************************************************** */
 /*                                                                            */
 /*                                                        :::      ::::::::   */
-/*   stack_print.c                                      :+:      :+:    :+:   */
+/*   checker_bonus.h                                    :+:      :+:    :+:   */
 /*                                                    +:+ +:+         +:+     */
 /*   By: marcde-c <marcde-c@student.42.fr>          +#+  +:+       +#+        */
 /*                                                +#+#+#+#+#+   +#+           */
-/*   Created: 2026/07/28 15:02:16 by marcde-c          #+#    #+#             */
-/*   Updated: 2026/07/28 15:02:20 by marcde-c         ###   ########.fr       */
+/*   Created: 2026/07/29 12:00:00 by marcde-c          #+#    #+#             */
+/*   Updated: 2026/07/29 14:56:24 by marcde-c         ###   ########.fr       */
 /*                                                                            */
 /* ************************************************************************** */
 
-#include "push_swap.h"
+#ifndef CHECKER_BONUS_H
+# define CHECKER_BONUS_H
 
-void	stack_print(t_stack *head)
-{
-	t_stack	*current;
+# include "push_swap.h"
 
-	current = head;
-	while (current != NULL)
-	{
-		ft_putstr_fd("[", 1);
-		ft_putnbr_long_fd(current->content, 1);
-		ft_putstr_fd("]", 1);
-		if (current->next != NULL)
-			ft_putstr_fd(" -> ", 1);
-		current = current->next;
-	}
-	write(1, "\n", 1);
-}
+# define CHECKER_LINE_MAX 8
+
+int					checker_read_line(char *line, int size);
+int					checker_apply(char *op, t_stack **a, t_stack **b,
+						t_strategy *opt);
+void				checker_run(t_stack **a, t_stack **b, t_strategy *opt);
+
+#endif

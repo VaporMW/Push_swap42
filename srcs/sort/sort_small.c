@@ -36,7 +36,7 @@ static int	find_min_index(t_stack *a)
 	return (min_idx);
 }
 
-static void	sort_three(t_stack **a, t_strategy *opt)
+void	sort_three(t_stack **a, t_strategy *opt)
 {
 	long	v0;
 	long	v1;

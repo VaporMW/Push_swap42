@@ -4,3 +4,5 @@ checker
 .vscode/
 bench*.txt
 args.txt
+ops.txt
+tester_failed_input_*.txt

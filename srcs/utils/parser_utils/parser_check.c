@@ -36,7 +36,9 @@ int	parser_check_fmt_and_flags(char **dst, t_strategy *opt)
 	i = 0;
 	while (dst[i] != NULL)
 	{
-		if (ft_strncmp(dst[i], "--bench", 8) == 0)
+		if (opt->is_checker && parser_is_flag(dst[i]))
+			return (0);
+		else if (ft_strncmp(dst[i], "--bench", 8) == 0)
 			opt->is_bench = 1;
 		else if (ft_strncmp(dst[i], "--simple", 9) == 0)
 			opt->sort_mode = "simple";

@@ -12,7 +12,13 @@
 
 #include "push_swap.h"
 
-void	stack_append(t_stack **stack_a, long content)
+int	stack_append(t_stack **stack_a, long content)
 {
-	ft_lstadd_back(stack_a, ft_lstnew(content));
+	t_stack	*node;
+
+	node = ft_lstnew(content);
+	if (node == NULL)
+		return (0);
+	ft_lstadd_back(stack_a, node);
+	return (1);
 }

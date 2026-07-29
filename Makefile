@@ -1,16 +1,25 @@
 CC = cc
 
-CFLAGS = -Wall -Wextra -Werror -g -I./includes
+CFLAGS = -Wall -Wextra -Werror -I./includes
 
-RM = rm -rf
+RM = rm -f
 
 NAME = push_swap
 
-SRCS =  main.c \
-        srcs/sort/sort_init.c \
+BONUS_NAME = checker
+
+HEADERS = includes/push_swap.h
+
+BONUS_HEADERS = includes/push_swap.h includes/checker_bonus.h
+
+COMMON = srcs/sort/sort_init.c \
         srcs/sort/sort_small.c \
+        srcs/sort/sort_insertion.c \
         srcs/sort/sort_chunk.c \
         srcs/sort/sort_radix.c \
+        srcs/sort/sort_greedy.c \
+        srcs/sort/sort_cost.c \
+        srcs/sort/sort_move.c \
         srcs/sort/sort_print_bench.c \
         srcs/sort/sort_adaptative.c \
         srcs/sort/sort_strategy.c \
@@ -43,23 +52,36 @@ SRCS =  main.c \
         srcs/utils/libft_utils/ft_strncmp.c \
         srcs/utils/libft_utils/ft_strlen.c
 
+SRCS = main.c $(COMMON)
+
+BONUS_SRCS = checker_bonus.c \
+        srcs/checker/checker_exec_bonus.c \
+        srcs/checker/checker_read_bonus.c \
+        $(COMMON)
+
 OBJS = $(SRCS:.c=.o)
 
+BONUS_OBJS = $(BONUS_SRCS:.c=.o)
+
 all: $(NAME)
+
+bonus: $(BONUS_NAME)
 
 $(NAME): $(OBJS)
 	$(CC) $(CFLAGS) $(OBJS) -o $(NAME)
 
-%.o: %.c
+$(BONUS_NAME): $(BONUS_OBJS)
+	$(CC) $(CFLAGS) $(BONUS_OBJS) -o $(BONUS_NAME)
+
+%.o: %.c $(BONUS_HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	$(RM) $(OBJS)
+	$(RM) $(OBJS) $(BONUS_OBJS)
 
 fclean: clean
-	$(RM) $(NAME)
+	$(RM) $(NAME) $(BONUS_NAME)
 
 re: fclean all
 
-
-.PHONY: all clean fclean re
+.PHONY: all bonus clean fclean re

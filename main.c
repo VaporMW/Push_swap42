@@ -25,6 +25,8 @@ int	main(int argc, char **argv)
 	stack_b = NULL;
 	sort_init(&opt);
 	stack_init(argc, argv, &stack_a, &opt);
+	if (stack_a == NULL)
+		return (0);
 	stack_assign_index(stack_a);
 	disorder = stack_disorder(stack_a);
 	opt.disorder_pct = disorder;

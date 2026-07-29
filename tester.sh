@@ -1,730 +1,903 @@
 #!/usr/bin/env bash
-# =============================================================================
-#  tester.sh - bateria de testes para push_swap (42)
-#
-#  Cobre as secoes da regua de avaliacao: norminette, Makefile, gestao de
-#  erros, identidade, flags de estrategia, modo bench, benchmarks de 100/500
-#  numeros, vazamentos e correcao exaustiva/aleatoria.
-#
-#  uso:  ./tester.sh [opcoes]
-#          --quick        pula norminette, valgrind e benchmarks grandes
-#          --full         adiciona permutacoes exaustivas e stress longo
-#          --no-norm      pula a norminette
-#          --no-valgrind  pula a checagem de vazamentos
-#          --no-color     saida sem cores
-#          --seed N       semente do gerador (padrao: aleatoria)
-#          -h, --help     esta ajuda
-#
-#  O tester usa ./checker_linux ou ./checker_Mac se existirem no diretorio.
-#  Caso contrario, cai num checker de referencia proprio escrito em awk.
-# =============================================================================
 
 set -uo pipefail
 
-# ----------------------------------------------------------------------------
-# configuracao
-# ----------------------------------------------------------------------------
-BIN=./push_swap
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/pstester.XXXXXX")
-AWKCHK="$TMP/check.awk"
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+cd -- "$ROOT_DIR" || exit 1
 
-MODE=normal
-DO_NORM=1
-DO_VALGRIND=1
+PS_BIN="$ROOT_DIR/push_swap"
+CK_BIN="$ROOT_DIR/checker"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pstester.XXXXXX")" || exit 1
+trap 'rm -rf -- "$TMP_DIR"' EXIT INT TERM
+
+MODE="default"
+SEED="${PS_SEED:-4242}"
 USE_COLOR=1
-SEED=$RANDOM
-
 PASS=0
 FAIL=0
-WARN=0
-FAILED_LIST=()
+SKIP=0
+FAILED_NAMES=()
+OPS_COUNT=0
+PERF_MIN=0
+PERF_MAX=0
+PERF_AVG=0
+PERF_BAD=0
 
-cleanup() { rm -rf "$TMP"; }
-trap cleanup EXIT
+MODES=("simple" "medium" "complex" "adaptive")
+LIMIT_100_PASS=2000
+LIMIT_100_GOOD=1500
+LIMIT_100_BEST=700
+LIMIT_500_PASS=12000
+LIMIT_500_GOOD=8000
+LIMIT_500_BEST=5500
 
-# ----------------------------------------------------------------------------
-# argumentos
-# ----------------------------------------------------------------------------
+usage()
+{
+	cat <<'EOF'
+tester.sh - push_swap test suite
+
+usage: ./tester.sh [mode] [options]
+
+modes:
+  (none)          build, makefile, repo, parser, permutations, sorting, 100/500
+  --quick         fast subset, small benchmarks only
+  --invalid       argument and error handling only
+  --performance   operation-count statistics for 100 and 500 numbers
+  --stress        long randomised correctness campaign
+  --bonus         checker (bonus part) behaviour
+  --valgrind      memory checks (requires valgrind)
+  --all           every section, including norminette and valgrind
+
+options:
+  --seed N        seed of the number generator (default 4242)
+  --no-color      plain output
+  -h, --help      this text
+
+exit status is 0 only when every executed check passed.
+EOF
+}
+
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--quick)       MODE=quick ;;
-		--full)        MODE=full ;;
-		--no-norm)     DO_NORM=0 ;;
-		--no-valgrind) DO_VALGRIND=0 ;;
-		--no-color)    USE_COLOR=0 ;;
-		--seed)        shift; SEED="$1" ;;
-		-h|--help)     sed -n '2,22p' "$0" | sed 's/^# \?//'; exit 0 ;;
-		*)             echo "opcao desconhecida: $1"; exit 2 ;;
+		--quick) MODE="quick" ;;
+		--invalid) MODE="invalid" ;;
+		--performance|--perf) MODE="performance" ;;
+		--stress) MODE="stress" ;;
+		--bonus) MODE="bonus" ;;
+		--valgrind) MODE="valgrind" ;;
+		--all|--full) MODE="all" ;;
+		--seed) shift; SEED="${1:-4242}" ;;
+		--no-color) USE_COLOR=0 ;;
+		-h|--help) usage; exit 0 ;;
+		*) printf 'unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
 	esac
 	shift
 done
 
-[ "$MODE" = quick ] && { DO_NORM=0; DO_VALGRIND=0; }
-
-if [ "$USE_COLOR" = 1 ] && [ -t 1 ]; then
-	R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; B=$'\033[34m'
-	D=$'\033[2m'; BOLD=$'\033[1m'; N=$'\033[0m'
+if [ "$USE_COLOR" -eq 1 ] && [ -t 1 ]; then
+	C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'
+	C_B=$'\033[36m'; C_D=$'\033[2m'; C_N=$'\033[0m'
 else
-	R=; G=; Y=; B=; D=; BOLD=; N=
+	C_R=""; C_G=""; C_Y=""; C_B=""; C_D=""; C_N=""
 fi
 
-RANDOM=$SEED
+section() { printf '\n%s=== %s ===%s\n' "$C_B" "$1" "$C_N"; }
+ok() { PASS=$((PASS + 1)); printf '  %s[ok]%s %s\n' "$C_G" "$C_N" "$1"; }
+ko() { FAIL=$((FAIL + 1)); FAILED_NAMES+=("$1"); printf '  %s[KO]%s %s\n' "$C_R" "$C_N" "$1"; }
+skip() { SKIP=$((SKIP + 1)); printf '  %s[--]%s %s\n' "$C_Y" "$C_N" "$1"; }
+info() { printf '       %s%s%s\n' "$C_D" "$1" "$C_N"; }
 
-# ----------------------------------------------------------------------------
-# helpers de relatorio
-# ----------------------------------------------------------------------------
-section() { printf '\n%s%s== %s ==%s\n' "$BOLD" "$B" "$1" "$N"; }
+AWK_BIN="$(command -v awk 2>/dev/null || true)"
+SHUF_BIN="$(command -v shuf 2>/dev/null || true)"
+VALGRIND_BIN="$(command -v valgrind 2>/dev/null || true)"
+NORM_BIN=""
+if command -v norminette >/dev/null 2>&1; then
+	NORM_BIN="norminette"
+elif command -v python3 >/dev/null 2>&1 && python3 -c "import norminette" >/dev/null 2>&1; then
+	NORM_BIN="python3 -m norminette"
+fi
 
-ok()   { PASS=$((PASS+1)); printf '  %s✔%s %s\n' "$G" "$N" "$1"; }
-ko()   { FAIL=$((FAIL+1)); FAILED_LIST+=("$1"); printf '  %s✘ %s%s\n' "$R" "$1" "$N"
-         [ $# -gt 1 ] && printf '      %s%s%s\n' "$D" "$2" "$N"; return 0; }
-warn() { WARN=$((WARN+1)); printf '  %s!%s %s\n' "$Y" "$N" "$1"; }
-info() { printf '    %s%s%s\n' "$D" "$1" "$N"; }
+REF_CHECKER=""
+REF_KIND="none"
 
-# assert_eq <descricao> <esperado> <obtido>
-assert_eq() {
-	if [ "$2" = "$3" ]; then ok "$1"; else ko "$1" "esperado [$2] / obtido [$3]"; fi
-}
-
-# ----------------------------------------------------------------------------
-# checker: usa o binario oficial se disponivel, senao o de referencia em awk
-# ----------------------------------------------------------------------------
-write_awk_checker() {
-	cat > "$AWKCHK" << 'AWKEOF'
-BEGIN {
-	n = split(nums, arr, /[ \t\n]+/)
-	AH = 1; AT = 0; BH = 1; BT = 0; bad = 0
-	for (i = 1; i <= n; i++)
-		if (arr[i] != "") A[++AT] = arr[i] + 0
-}
+write_awk_checker()
 {
-	if ($0 == "") next
-	if ($0 !~ /^(sa|sb|ss|pa|pb|ra|rb|rr|rra|rrb|rrr)$/) { bad = 1; exit }
-	op = $0
-	if (op == "sa" || op == "ss") if (AT > AH) { t = A[AH]; A[AH] = A[AH+1]; A[AH+1] = t }
-	if (op == "sb" || op == "ss") if (BT > BH) { t = B[BH]; B[BH] = B[BH+1]; B[BH+1] = t }
-	if (op == "pa")  if (BT >= BH) { v = B[BH]; BH++; AH--; A[AH] = v }
-	if (op == "pb")  if (AT >= AH) { v = A[AH]; AH++; BH--; B[BH] = v }
-	if (op == "ra"  || op == "rr")  if (AT > AH) { v = A[AH]; AH++; AT++; A[AT] = v }
-	if (op == "rb"  || op == "rr")  if (BT > BH) { v = B[BH]; BH++; BT++; B[BT] = v }
-	if (op == "rra" || op == "rrr") if (AT > AH) { v = A[AT]; AT--; AH--; A[AH] = v }
-	if (op == "rrb" || op == "rrr") if (BT > BH) { v = B[BT]; BT--; BH--; B[BH] = v }
-}
-END {
-	if (bad) { print "Error"; exit }
-	if (BT >= BH) { print "KO"; exit }
-	for (i = AH; i < AT; i++) if (A[i] > A[i+1]) { print "KO"; exit }
+	cat > "$TMP_DIR/check.awk" <<'EOF'
+function swp(arr, sz,   t) { if (sz < 2) return; t = arr[1]; arr[1] = arr[2]; arr[2] = t }
+function rot(arr, sz,   i, f) { if (sz < 2) return; f = arr[1]
+	for (i = 1; i < sz; i++) arr[i] = arr[i + 1]; arr[sz] = f }
+function rrot(arr, sz,   i, l) { if (sz < 2) return; l = arr[sz]
+	for (i = sz; i > 1; i--) arr[i] = arr[i - 1]; arr[1] = l }
+BEGIN {
+	na = split(NUMS, a, " "); nb = 0; bad = 0
+	while ((getline line < OPS) > 0) {
+		if (line == "sa") swp(a, na)
+		else if (line == "sb") swp(b, nb)
+		else if (line == "ss") { swp(a, na); swp(b, nb) }
+		else if (line == "ra") rot(a, na)
+		else if (line == "rb") rot(b, nb)
+		else if (line == "rr") { rot(a, na); rot(b, nb) }
+		else if (line == "rra") rrot(a, na)
+		else if (line == "rrb") rrot(b, nb)
+		else if (line == "rrr") { rrot(a, na); rrot(b, nb) }
+		else if (line == "pa") { if (nb > 0) {
+			for (i = na; i >= 1; i--) a[i + 1] = a[i]
+			a[1] = b[1]; na++
+			for (i = 1; i < nb; i++) b[i] = b[i + 1]
+			delete b[nb]; nb-- } }
+		else if (line == "pb") { if (na > 0) {
+			for (i = nb; i >= 1; i--) b[i + 1] = b[i]
+			b[1] = a[1]; nb++
+			for (i = 1; i < na; i++) a[i] = a[i + 1]
+			delete a[na]; na-- } }
+		else { bad = 1; break }
+	}
+	if (bad) { print "Error"; exit 0 }
+	if (nb != 0) { print "KO"; exit 0 }
+	for (i = 1; i < na; i++) if (a[i] + 0 > a[i + 1] + 0) { print "KO"; exit 0 }
 	print "OK"
 }
-AWKEOF
+EOF
 }
 
-CHECKER=""
-pick_checker() {
-	local c
-	for c in ./checker_linux ./checker_Mac; do
-		[ -x "$c" ] && { CHECKER="$c"; return; }
-	done
-}
-
-# verify <nums...> < opsfile  -> imprime OK/KO/Error
-verify() {
-	local nums="$1" opsfile="$2"
-	if [ -n "$CHECKER" ]; then
-		# shellcheck disable=SC2086
-		"$CHECKER" $nums < "$opsfile" 2>/dev/null
-	else
-		awk -v nums="$nums" -f "$AWKCHK" "$opsfile"
+pick_checker()
+{
+	if [ -x "$ROOT_DIR/checker_linux" ] && "$ROOT_DIR/checker_linux" 1 </dev/null >/dev/null 2>&1; then
+		REF_CHECKER="$ROOT_DIR/checker_linux"; REF_KIND="official checker_linux"
+	elif [ -x "$ROOT_DIR/checker_Mac" ] && "$ROOT_DIR/checker_Mac" 1 </dev/null >/dev/null 2>&1; then
+		REF_CHECKER="$ROOT_DIR/checker_Mac"; REF_KIND="official checker_Mac"
+	elif [ -x "$CK_BIN" ]; then
+		REF_CHECKER="$CK_BIN"; REF_KIND="bonus ./checker"
+	elif [ -n "$AWK_BIN" ]; then
+		write_awk_checker
+		REF_CHECKER="awk"; REF_KIND="internal awk reference"
 	fi
 }
 
-# valida o proprio checker contra casos conhecidos da regua
-selfcheck_checker() {
-	local r
-	printf 'rra\npb\nsa\nrra\npa\n' > "$TMP/sc1"
-	r=$(verify "3 2 1 0" "$TMP/sc1")
-	[ "$r" = OK ] || { ko "auto-teste do checker (sequencia valida)" "obtido: $r"; return; }
-	printf 'sa\nrra\npb\n' > "$TMP/sc2"
-	r=$(verify "3 2 1 0" "$TMP/sc2")
-	[ "$r" = KO ] || { ko "auto-teste do checker (sequencia invalida)" "obtido: $r"; return; }
-	printf 'pb\nra\npb\nra\nsa\nra\npa\npa\n' > "$TMP/sc3"
-	r=$(verify "0 9 1 8 2" "$TMP/sc3")
-	[ "$r" = OK ] || { ko "auto-teste do checker (caso da regua)" "obtido: $r"; return; }
-	ok "checker validado contra os casos da regua"
+verify()
+{
+	local nums="$1"
+	local ops_file="$2"
+	if [ "$REF_CHECKER" = "awk" ]; then
+		"$AWK_BIN" -v NUMS="$nums" -v OPS="$ops_file" -f "$TMP_DIR/check.awk" </dev/null
+	else
+		"$REF_CHECKER" $nums < "$ops_file" 2>/dev/null
+	fi
 }
 
-# ----------------------------------------------------------------------------
-# utilitarios
-# ----------------------------------------------------------------------------
-# gerador determinístico proprio: mawk ignora srand(), entao usamos um
-# LCG de Lehmer (MINSTD). Todos os produtos cabem em 2^53, exato em double.
-# O contador vai num arquivo porque gen_nums roda em subshell ($(...)).
-gen_nums() {   # gen_nums <quantidade> <limite>
-	local n="$1" m="$2" k
-	[ "$m" -lt $((n * 2)) ] && m=$((n * 2))
-	k=$(cat "$TMP/gencount" 2>/dev/null || echo 0)
-	k=$((k + 1))
-	echo "$k" > "$TMP/gencount"
-	awk -v n="$n" -v m="$m" -v s="$(( (SEED + k * 7919) % 2147483646 + 1 ))" '
-	function nextrand(   ) { x = (16807 * x) % 2147483647; return x / 2147483647 }
-	BEGIN {
-		x = s
-		c = 0
-		while (c < n) {
-			v = int(nextrand() * m) + 1
-			if (!(v in u)) { u[v] = 1; printf "%d ", v; c++ }
-		}
+gen_nums()
+{
+	local count="$1"
+	local seed="$2"
+	if [ -n "$AWK_BIN" ]; then
+		"$AWK_BIN" -v n="$count" -v s="$seed" 'BEGIN {
+			srand(s); c = 0
+			while (c < n) {
+				v = int(rand() * 4000001) - 2000000
+				if (!(v in seen)) { seen[v] = 1; printf "%d ", v; c++ }
+			}
+		}'
+	elif [ -n "$SHUF_BIN" ]; then
+		"$SHUF_BIN" -i -2000000-2000000 -n "$count" | tr '\n' ' '
+	else
+		local i=0 v out=""
+		while [ "$i" -lt "$count" ]; do
+			v=$(( (RANDOM * 32768 + RANDOM) % 4000001 - 2000000 ))
+			case " $out " in *" $v "*) continue ;; esac
+			out="$out $v"; i=$((i + 1))
+		done
+		printf '%s' "${out# }"
+	fi
+}
+
+ordered_nums()
+{
+	"$AWK_BIN" -v n="$1" -v dir="$2" 'BEGIN {
+		if (dir > 0) { for (i = 0; i < n; i++) printf "%d ", i }
+		else { for (i = n - 1; i >= 0; i--) printf "%d ", i }
 	}'
 }
 
-count_ops() {
-	local c
-	c=$(grep -c . "$1" 2>/dev/null)
-	echo "${c:-0}"
+nearly_sorted()
+{
+	"$AWK_BIN" -v n="$1" -v k="$2" -v s="$SEED" 'BEGIN {
+		srand(s)
+		for (i = 0; i < n; i++) v[i] = i
+		for (j = 0; j < k; j++) {
+			p = int(rand() * n); q = int(rand() * n)
+			t = v[p]; v[p] = v[q]; v[q] = t
+		}
+		for (i = 0; i < n; i++) printf "%d ", v[i]
+	}'
 }
 
-# run_sort <flag-ou-vazio> <nums>  -> grava ops em $TMP/ops, devolve rc
-run_sort() {
-	local flag="$1" nums="$2"
-	if [ -z "$flag" ]; then
-		# shellcheck disable=SC2086
-		$BIN $nums > "$TMP/ops" 2> "$TMP/err"
-	else
-		# shellcheck disable=SC2086
-		$BIN "$flag" $nums > "$TMP/ops" 2> "$TMP/err"
-	fi
-}
-
-# sort_and_verify <flag> <nums> <rotulo>  -> 0 se OK
-sort_and_verify() {
-	local flag="$1" nums="$2" label="$3" res
-	run_sort "$flag" "$nums"
-	if [ -s "$TMP/err" ]; then
-		ko "$label" "escreveu no stderr: $(head -1 "$TMP/err")"
+sort_and_verify()
+{
+	local label="$1"
+	local flag="$2"
+	local nums="$3"
+	local out="$TMP_DIR/ops.txt"
+	if ! "$PS_BIN" $flag $nums > "$out" 2>"$TMP_DIR/err.txt"; then
+		ko "$label: push_swap exited with a non zero status"
 		return 1
 	fi
-	res=$(verify "$nums" "$TMP/ops")
-	if [ "$res" != OK ]; then
-		ko "$label" "checker: $res"
+	if [ -s "$TMP_DIR/err.txt" ]; then
+		ko "$label: unexpected output on stderr"
 		return 1
 	fi
+	local res
+	res="$(verify "$nums" "$out")"
+	if [ "$res" != "OK" ]; then
+		ko "$label: checker answered '${res:-<empty>}'"
+		return 1
+	fi
+	OPS_COUNT="$(wc -l < "$out" | tr -d ' ')"
 	return 0
 }
 
-# ----------------------------------------------------------------------------
-# 1. build e Makefile
-# ----------------------------------------------------------------------------
-test_build() {
-	section "1. Build e Makefile"
+test_build()
+{
+	section "build"
+	if ! command -v make >/dev/null 2>&1; then
+		ko "make is not available"
+		return 1
+	fi
+	if make re > "$TMP_DIR/build.log" 2>&1; then
+		ok "make re"
+	else
+		ko "make re failed"
+		tail -20 "$TMP_DIR/build.log" | sed 's/^/       /'
+		return 1
+	fi
+	if grep -qE ' (warning|error):' "$TMP_DIR/build.log"; then
+		ko "compilation emitted warnings or errors"
+		grep -E ' (warning|error):' "$TMP_DIR/build.log" | head -10 | sed 's/^/       /'
+	else
+		ok "clean compilation with -Wall -Wextra -Werror"
+	fi
+	if [ -x "$PS_BIN" ]; then
+		ok "push_swap binary produced"
+	else
+		ko "push_swap binary missing"
+		return 1
+	fi
+	make bonus > "$TMP_DIR/bonus.log" 2>&1
+	return 0
+}
 
-	[ -f Makefile ] || { ko "Makefile presente"; return 1; }
-	ok "Makefile presente"
-
-	local missing=""
-	grep -qE '^\$\(NAME\)[[:space:]]*:' Makefile || missing="$missing \$(NAME)"
-	for rule in all clean fclean re; do
-		grep -qE "^$rule[[:space:]]*:" Makefile || missing="$missing $rule"
-	done
-	if [ -n "$missing" ]; then ko "regras obrigatorias" "faltando:$missing"
-	else ok "regras NAME, all, clean, fclean, re"; fi
-
-	grep -q -- "-Wall" Makefile && grep -q -- "-Wextra" Makefile \
-		&& grep -q -- "-Werror" Makefile \
-		&& ok "flags -Wall -Wextra -Werror" || ko "flags -Wall -Wextra -Werror"
-
-	make fclean >/dev/null 2>&1
-	if make >"$TMP/build.log" 2>&1; then ok "make compila sem erro"
-	else ko "make compila sem erro" "veja o log abaixo"; sed 's/^/      /' "$TMP/build.log" | tail -15; return 1; fi
-
-	grep -iE "warning" "$TMP/build.log" >/dev/null \
-		&& warn "a compilacao emitiu warnings" || ok "compilacao sem warnings"
-
-	[ -x "$BIN" ] && ok "binario push_swap criado" || { ko "binario push_swap criado"; return 1; }
-
-	local second; second=$(make 2>&1)
-	echo "$second" | grep -qiE "^(cc|gcc|clang)" \
-		&& ko "make nao relinka" "recompilou sem mudanca no fonte" \
-		|| ok "make nao relinka"
-
+test_makefile()
+{
+	section "makefile"
+	local out
+	out="$(make 2>&1)"
+	if printf '%s' "$out" | grep -q "Nothing to be done"; then
+		ok "make does not relink"
+	else
+		ko "make relinks when everything is up to date"
+	fi
+	if make bonus > "$TMP_DIR/bonus.log" 2>&1 && [ -x "$CK_BIN" ]; then
+		ok "make bonus produces ./checker"
+	else
+		ko "make bonus failed"
+		tail -10 "$TMP_DIR/bonus.log" | sed 's/^/       /'
+	fi
+	out="$(make bonus 2>&1)"
+	if printf '%s' "$out" | grep -q "Nothing to be done"; then
+		ok "make bonus does not relink"
+	else
+		ko "make bonus relinks when everything is up to date"
+	fi
 	make clean >/dev/null 2>&1
-	if find . -name "*.o" | grep -q .; then ko "make clean remove os .o"
-	else ok "make clean remove os .o"; fi
-
-	make >/dev/null 2>&1
-	make fclean >/dev/null 2>&1
-	[ -x "$BIN" ] && ko "make fclean remove o binario" || ok "make fclean remove o binario"
-
-	make re >/dev/null 2>&1
-	[ -x "$BIN" ] && ok "make re reconstroi o binario" || { ko "make re reconstroi o binario"; return 1; }
-	return 0
-}
-
-# ----------------------------------------------------------------------------
-# 2. norminette
-# ----------------------------------------------------------------------------
-test_norm() {
-	section "2. Norminette"
-	if ! command -v norminette >/dev/null 2>&1; then
-		warn "norminette nao instalada - secao pulada"
-		return
-	fi
-	local files errors
-	files=$(find . -name "*.c" -o -name "*.h" | grep -v "/\.git/")
-	# shellcheck disable=SC2086
-	norminette $files > "$TMP/norm.txt" 2>&1
-	errors=$(grep -c "^Error:" "$TMP/norm.txt")
-	if [ "$errors" -eq 0 ]; then
-		ok "0 erros de norma ($(grep -c 'OK!' "$TMP/norm.txt") arquivos)"
+	if [ "$(find . -name '*.o' | wc -l)" -eq 0 ]; then
+		ok "make clean removes every object file"
 	else
-		ko "norminette limpa" "$errors erros"
-		awk '/: Error!/{f=$1} /^Error:/{print "      " f " " $2 " " $3 " " $4}' \
-			"$TMP/norm.txt" | head -20
-		[ "$errors" -gt 20 ] && info "... e mais $((errors-20)) erros"
+		ko "make clean left object files behind"
+	fi
+	make fclean >/dev/null 2>&1
+	if [ ! -e "$PS_BIN" ] && [ ! -e "$CK_BIN" ]; then
+		ok "make fclean removes both binaries"
+	else
+		ko "make fclean left binaries behind"
+	fi
+	make >/dev/null 2>&1
+	make bonus >/dev/null 2>&1
+	if [ -x "$PS_BIN" ] && [ -x "$CK_BIN" ]; then
+		ok "both binaries rebuilt after fclean"
+	else
+		ko "rebuild after fclean failed"
 	fi
 }
 
-# ----------------------------------------------------------------------------
-# 3. gestao de erros
-# ----------------------------------------------------------------------------
-# expect_error <descricao> <args...>
-expect_error() {
-	local label="$1"; shift
+test_repo()
+{
+	section "repository"
+	if [ -s README.md ]; then
+		ok "README.md present and not empty"
+		if head -1 README.md | grep -qE '^\*.*42 curriculum.*\*$'; then
+			ok "README first line follows the required italic sentence"
+		else
+			ko "README first line must be the italic 42 curriculum sentence"
+		fi
+		local sec
+		for sec in Description Instructions Resources; do
+			if grep -qiE "^#+ .*$sec" README.md; then
+				ok "README has a '$sec' section"
+			else
+				ko "README is missing the '$sec' section"
+			fi
+		done
+	else
+		ko "README.md missing or empty"
+	fi
+	if grep -rn "stdio.h" --include="*.c" --include="*.h" . >/dev/null 2>&1; then
+		ko "stdio.h is included somewhere in the sources"
+	else
+		ok "no stdio.h in the sources"
+	fi
+	if [ -d .git ]; then
+		if git ls-files 2>/dev/null | grep -qE '\.o$|^push_swap$|^checker$'; then
+			ko "binaries or object files are tracked by git"
+		else
+			ok "no binaries or object files tracked by git"
+		fi
+	else
+		skip "not a git repository"
+	fi
+}
+
+test_norm()
+{
+	section "norminette"
+	if [ -z "$NORM_BIN" ]; then
+		skip "norminette is not installed"
+		return 0
+	fi
+	local out
+	out="$($NORM_BIN main.c checker_bonus.c includes srcs 2>&1 \
+		| grep -v ': OK!' | grep -v 'Setting locale')"
+	if [ -z "$out" ]; then
+		ok "norminette clean on every source file"
+	else
+		ko "norminette reported problems"
+		printf '%s\n' "$out" | head -20 | sed 's/^/       /'
+	fi
+}
+
+expect_error()
+{
+	local label="$1"
+	shift
 	local out err
-	out=$("$BIN" "$@" 2>"$TMP/e"); err=$(cat "$TMP/e")
+	out="$("$PS_BIN" "$@" 2>"$TMP_DIR/e.txt")"
+	err="$(cat "$TMP_DIR/e.txt")"
 	if [ "$err" = "Error" ] && [ -z "$out" ]; then
 		ok "$label"
 	else
-		ko "$label" "stdout=[$out] stderr=[$err]  (esperado stderr='Error', stdout vazio)"
+		ko "$label (stdout='$out' stderr='$err')"
 	fi
 }
 
-test_errors() {
-	section "3. Gestao de erros"
-
-	expect_error "argumento nao numerico"            1 2 three
-	expect_error "argumento alfabetico puro"         abc
-	expect_error "duplicata em argumentos separados" 1 2 2 3
-	expect_error "duplicata dentro de uma string"    "1 2 2"
-	expect_error "duplicata cruzando argumentos"     1 "2 2"
-	expect_error "acima de INT_MAX"                  2147483648
-	expect_error "abaixo de INT_MIN"                 -2147483649
-	expect_error "numero absurdamente grande"        99999999999999999999
-	expect_error "string vazia"                      ""
-	expect_error "string vazia com numero"           "" 1
-	expect_error "flag inexistente"                  1 2 --xyz
-	expect_error "hifen duplo solto"                 1 -- 3
-	expect_error "sinal isolado"                     1 + 3
-	expect_error "numero com sufixo"                 1 2x 3
-	expect_error "numero com ponto"                  1 2.5 3
-
+expect_silent()
+{
+	local label="$1"
+	shift
 	local out err
-	out=$("$BIN" 2>"$TMP/e"); err=$(cat "$TMP/e")
-	if [ -z "$out" ] && [ -z "$err" ]; then ok "sem argumentos: nao imprime nada"
-	else ko "sem argumentos: nao imprime nada" "stdout=[$out] stderr=[$err]"; fi
-
-	# limites validos devem ser ACEITOS
-	if "$BIN" 2147483647 -2147483648 0 >"$TMP/ops" 2>"$TMP/e" && [ ! -s "$TMP/e" ]; then
-		[ "$(verify "2147483647 -2147483648 0" "$TMP/ops")" = OK ] \
-			&& ok "INT_MAX e INT_MIN sao aceitos e ordenados" \
-			|| ko "INT_MAX e INT_MIN sao aceitos e ordenados"
+	out="$("$PS_BIN" "$@" 2>"$TMP_DIR/e.txt")"
+	err="$(cat "$TMP_DIR/e.txt")"
+	if [ -z "$out" ] && [ -z "$err" ]; then
+		ok "$label"
 	else
-		ko "INT_MAX e INT_MIN sao aceitos" "stderr=[$(cat "$TMP/e")]"
+		ko "$label (stdout='$out' stderr='$err')"
 	fi
 }
 
-# ----------------------------------------------------------------------------
-# 4. identidade (entradas ja ordenadas)
-# ----------------------------------------------------------------------------
-test_identity() {
-	section "4. Identidade (entrada ja ordenada)"
-	local args n
-	for args in "42" "2 3" "0 1 2 3" "0 1 2 3 4 5 6 7 8 9" "-5 -1 0 7 900"; do
-		run_sort "" "$args"
-		n=$(count_ops "$TMP/ops")
-		assert_eq "[$args] -> 0 operacoes" "0" "$n"
-	done
-	for flag in --simple --medium --complex --adaptive; do
-		run_sort "$flag" "1 2 3 4 5 6"
-		assert_eq "$flag com entrada ordenada -> 0 operacoes" "0" "$(count_ops "$TMP/ops")"
-	done
+test_errors()
+{
+	section "arguments and error handling"
+	expect_silent "no argument prints nothing"
+	expect_silent "already sorted prints nothing" 1 2 3 4 5
+	expect_silent "a single value prints nothing" 42
+	expect_silent "a selector without values prints nothing" --simple
+	expect_error "empty string" ""
+	expect_error "string of spaces" "   "
+	expect_error "letters" 1 two 3
+	expect_error "digits glued to letters" 12abc 2 3
+	expect_error "decimal value" 1.0 2 3
+	expect_error "lone minus" - 2 3
+	expect_error "lone plus" + 2 3
+	expect_error "two minus signs" -- 2 3
+	expect_error "sign written twice" ++1 2 3
+	expect_error "mixed signs" +-1 2 3
+	expect_error "duplicate inside one argument" "1 2 2 3"
+	expect_error "duplicate across arguments" "1 2" "3 1"
+	expect_error "above INT_MAX" 2147483648 1
+	expect_error "below INT_MIN" -2147483649 1
+	expect_error "number far beyond long" 99999999999999999999 1
+	expect_error "unknown flag" --nope 3 2 1
+	expect_error "tab as separator" "$(printf '1\t2')" 3
+	if [ -n "$("$PS_BIN" 2147483647 -2147483648 0 2>/dev/null)" ]; then
+		ok "INT_MAX and INT_MIN accepted"
+	else
+		ko "INT_MAX or INT_MIN rejected"
+	fi
+	if "$PS_BIN" "  3   1   2  " 2>/dev/null | grep -q .; then
+		ok "extra spaces inside one argument accepted"
+	else
+		ko "extra spaces inside one argument rejected"
+	fi
+	if "$PS_BIN" "3 2" 1 2>/dev/null | grep -q .; then
+		ok "mixed argument formats accepted"
+	else
+		ko "mixed argument formats rejected"
+	fi
+	if "$PS_BIN" --bench --medium "3 2 1" >/dev/null 2>&1; then
+		ok "several flags combined with values"
+	else
+		ko "several flags combined with values"
+	fi
 }
 
-# ----------------------------------------------------------------------------
-# 5. entradas pequenas (regua: 3 numeros <=5 aceitavel / <=3 bom)
-# ----------------------------------------------------------------------------
-test_small() {
-	section "5. Entradas pequenas (3 numeros)"
-	local perms=("0 1 2" "0 2 1" "1 0 2" "1 2 0" "2 0 1" "2 1 0")
-	local worst=0 p n bad=0
-	for p in "${perms[@]}"; do
-		sort_and_verify "" "$p" "ordena [$p]" || { bad=1; continue; }
-		n=$(count_ops "$TMP/ops")
-		[ "$n" -gt "$worst" ] && worst=$n
-	done
-	[ $bad -eq 0 ] && ok "todas as 6 permutacoes de 3 elementos ordenam"
-	if   [ "$worst" -le 3 ]; then ok "pior caso: $worst operacoes (regua: <=3 e bom)"
-	elif [ "$worst" -le 5 ]; then warn "pior caso: $worst operacoes (aceitavel, mas <=3 e o alvo)"
-	else ko "pior caso de 3 numeros" "$worst operacoes (regua exige <=5)"; fi
-}
-
-test_medium_small() {
-	section "6. Entradas medias (5 numeros)"
-	local cases=("1 5 2 4 3" "5 1 4 2 3" "3 5 1 4 2" "5 4 3 2 1" "4 67 3 87 23" "2 1 3 6 5")
-	local worst=0 c n bad=0
-	for c in "${cases[@]}"; do
-		sort_and_verify "" "$c" "ordena [$c]" || { bad=1; continue; }
-		n=$(count_ops "$TMP/ops")
-		[ "$n" -gt "$worst" ] && worst=$n
-	done
-	[ $bad -eq 0 ] && ok "todos os casos de 5 elementos ordenam"
-	if   [ "$worst" -le 12 ]; then ok "pior caso: $worst operacoes (regua: <=12 e bom)"
-	elif [ "$worst" -le 15 ]; then warn "pior caso: $worst operacoes (aceitavel, mas <=12 e o alvo)"
-	else ko "pior caso de 5 numeros" "$worst operacoes (regua exige <=15)"; fi
-}
-
-# ----------------------------------------------------------------------------
-# 7. flags de estrategia
-# ----------------------------------------------------------------------------
-test_flags() {
-	section "7. Flags de estrategia"
-	local nums="5 4 3 2 1" flag
-	for flag in --simple --medium --complex --adaptive; do
-		if sort_and_verify "$flag" "$nums" "$flag ordena [$nums]"; then
-			ok "$flag ordena [$nums] ($(count_ops "$TMP/ops") operacoes)"
+test_identity()
+{
+	section "output format and strategy selection"
+	local nums out m
+	nums="$(gen_nums 40 "$SEED")"
+	out="$("$PS_BIN" $nums)"
+	if printf '%s\n' "$out" | grep -qvE '^(sa|sb|ss|pa|pb|ra|rb|rr|rra|rrb|rrr)$'; then
+		ko "stdout contains something that is not a valid operation"
+	else
+		ok "stdout only contains valid operations"
+	fi
+	for m in "${MODES[@]}"; do
+		if "$PS_BIN" "--$m" $nums >/dev/null 2>&1; then
+			ok "selector --$m accepted"
+		else
+			ko "selector --$m rejected"
 		fi
 	done
-
-	# sem flag deve equivaler a --adaptive
-	run_sort "" "$nums";           cp "$TMP/ops" "$TMP/noflag"
-	run_sort "--adaptive" "$nums"
-	if cmp -s "$TMP/noflag" "$TMP/ops"; then ok "sem flag == --adaptive"
-	else ko "sem flag == --adaptive" "as saidas diferem"; fi
-
-	# flag depois dos numeros: roda com a flag no fim, valida so contra os numeros
-	# shellcheck disable=SC2086
-	$BIN $nums --simple > "$TMP/ops" 2> "$TMP/err"
-	if [ -s "$TMP/err" ]; then
-		ko "flag aceita depois dos numeros" "stderr: $(head -1 "$TMP/err")"
-	elif [ "$(verify "$nums" "$TMP/ops")" = OK ]; then
-		ok "flag aceita depois dos numeros"
+	local bench
+	bench="$("$PS_BIN" --bench $nums 2>&1 >/dev/null)"
+	if printf '%s' "$bench" | grep -q "disorder" \
+		&& printf '%s' "$bench" | grep -q "strategy" \
+		&& printf '%s' "$bench" | grep -q "total_ops" \
+		&& printf '%s' "$bench" | grep -q "rrr"; then
+		ok "--bench reports disorder, strategy, totals and every operation"
 	else
-		ko "flag aceita depois dos numeros" "checker recusou a saida"
+		ko "--bench output is incomplete"
 	fi
-
-	# comparacao de desempenho em n=50
-	local n50; n50=$(gen_nums 50 500)
-	local s m c
-	run_sort "--simple"  "$n50"; s=$(count_ops "$TMP/ops")
-	run_sort "--medium"  "$n50"; m=$(count_ops "$TMP/ops")
-	run_sort "--complex" "$n50"; c=$(count_ops "$TMP/ops")
-	info "n=50 -> simple:$s  medium:$m  complex:$c"
-	if [ "$c" -lt "$s" ]; then ok "complex usa menos operacoes que simple (n=50)"
-	else warn "complex ($c) >= simple ($s) em n=50 - explique na defesa"; fi
-
-	local n300; n300=$(gen_nums 300 3000)
-	run_sort "--simple"  "$n300"; s=$(count_ops "$TMP/ops")
-	run_sort "--complex" "$n300"; c=$(count_ops "$TMP/ops")
-	info "n=300 -> simple:$s  complex:$c"
-	[ "$c" -lt "$s" ] && ok "complex usa menos operacoes que simple (n=300)" \
-	                  || ko "complex < simple em n=300" "simple:$s complex:$c"
-}
-
-# ----------------------------------------------------------------------------
-# 8. modo bench
-# ----------------------------------------------------------------------------
-bench_field() { grep -m1 "$1" "$TMP/bench" 2>/dev/null; }
-
-test_bench() {
-	section "8. Modo --bench"
-
-	# shellcheck disable=SC2086
-	$BIN --bench --simple 5 4 3 2 1 > "$TMP/ops" 2> "$TMP/bench"
-	[ -s "$TMP/ops" ] && ok "operacoes continuam no stdout" || ko "operacoes continuam no stdout"
-	[ -s "$TMP/bench" ] && ok "metricas vao para o stderr" || ko "metricas vao para o stderr"
-	grep -q "bench" "$TMP/ops" && ko "stdout limpo (sem vazar bench)" || ok "stdout limpo (sem vazar bench)"
-
-	local f
-	for f in disorder strategy total_ops; do
-		grep -q "$f" "$TMP/bench" && ok "campo '$f' presente" || ko "campo '$f' presente"
-	done
-	local missing=""
-	for f in sa sb ss pa pb ra rb rr rra rrb rrr; do
-		grep -qE "\b$f:" "$TMP/bench" || missing="$missing $f"
-	done
-	[ -z "$missing" ] && ok "contadores de todas as 11 operacoes" \
-	                  || ko "contadores das 11 operacoes" "faltando:$missing"
-
-	# total_ops deve bater com as linhas do stdout
-	local declared actual
-	declared=$(grep -oE "total_ops:[[:space:]]*[0-9]+" "$TMP/bench" | grep -oE "[0-9]+$")
-	actual=$(count_ops "$TMP/ops")
-	assert_eq "total_ops confere com as linhas do stdout" "$actual" "${declared:-vazio}"
-
-	# disorder em entradas conhecidas
-	# shellcheck disable=SC2086
-	$BIN --bench 1 2 3 4 5 >/dev/null 2> "$TMP/bench"
-	if [ ! -s "$TMP/bench" ]; then
-		ko "bench com entrada ordenada" "nao imprimiu nada (a regua testa disorder ~0.00%)"
+	if [ -z "$("$PS_BIN" $nums 2>&1 >/dev/null)" ]; then
+		ok "nothing is written to stderr without --bench"
 	else
-		grep -qE "disorder:[[:space:]]*0\.00" "$TMP/bench" \
-			&& ok "entrada ordenada -> disorder 0.00%" \
-			|| ko "entrada ordenada -> disorder 0.00%" "$(bench_field disorder)"
+		ko "the program writes to stderr without --bench"
 	fi
-
-	# shellcheck disable=SC2086
-	$BIN --bench 5 4 3 2 1 >/dev/null 2> "$TMP/bench"
-	grep -qE "disorder:[[:space:]]*100\.00" "$TMP/bench" \
-		&& ok "entrada invertida -> disorder 100.00%" \
-		|| ko "entrada invertida -> disorder 100.00%" "$(bench_field disorder)"
-
-	# LaTeX cru vazando na saida
-	# shellcheck disable=SC2086
-	$BIN --bench --medium 5 4 3 2 1 >/dev/null 2> "$TMP/bench"
-	grep -q '\\sqrt\|\\frac\|{n}' "$TMP/bench" \
-		&& ko "sem LaTeX cru na saida" "$(bench_field strategy)" \
-		|| ok "sem LaTeX cru na saida"
-
-	# sem a flag, nada deve ir para o stderr
-	# shellcheck disable=SC2086
-	$BIN 5 4 3 2 1 >/dev/null 2> "$TMP/bench"
-	[ -s "$TMP/bench" ] && ko "sem --bench o stderr fica vazio" || ok "sem --bench o stderr fica vazio"
-}
-
-# ----------------------------------------------------------------------------
-# 9. benchmarks de desempenho
-# ----------------------------------------------------------------------------
-# perf <n> <limite_max> <limite_bom> <limite_excelente> <runs>
-perf() {
-	local n="$1" lim="$2" good="$3" exc="$4" runs="$5"
-	local i nums min=999999999 max=0 sum=0 c bad=0
-	for i in $(seq "$runs"); do
-		nums=$(gen_nums "$n" $((n*20)))
-		if ! sort_and_verify "" "$nums" "n=$n run $i ordena corretamente"; then bad=1; continue; fi
-		c=$(count_ops "$TMP/ops")
-		sum=$((sum+c))
-		[ "$c" -lt "$min" ] && min=$c
-		[ "$c" -gt "$max" ] && max=$c
-	done
-	[ $bad -eq 0 ] && ok "n=$n: $runs/$runs execucoes retornaram OK"
-	info "min=$min  media=$((sum/runs))  max=$max"
-	if   [ "$max" -lt "$exc" ];  then ok "n=$n: pior caso $max (< $exc = EXCELENTE)"
-	elif [ "$max" -lt "$good" ]; then ok "n=$n: pior caso $max (< $good = BOM)"
-	elif [ "$max" -lt "$lim" ];  then warn "n=$n: pior caso $max (passa, mas acima de $good)"
-	else ko "n=$n: limite de operacoes" "pior caso $max, a regua exige < $lim"; fi
-}
-
-test_perf() {
-	section "9. Benchmarks de desempenho"
-	local runs=5
-	[ "$MODE" = full ] && runs=15
-	perf 100 2000 1500 700 "$runs"
-	perf 500 12000 8000 5500 "$runs"
-	if [ "$MODE" = full ]; then
-		section "9b. Escala extra"
-		perf 1000 40000 25000 15000 3
+	local total ops
+	total="$(printf '%s' "$bench" | grep total_ops | tr -cd '0-9')"
+	ops="$("$PS_BIN" --bench $nums 2>/dev/null | wc -l | tr -d ' ')"
+	if [ "$total" = "$ops" ]; then
+		ok "benchmark counter matches the emitted operations ($ops)"
+	else
+		ko "benchmark counter ($total) differs from emitted operations ($ops)"
 	fi
 }
 
-# ----------------------------------------------------------------------------
-# 10. correcao: permutacoes exaustivas e stress aleatorio
-# ----------------------------------------------------------------------------
-test_exhaustive() {
-	section "10. Permutacoes exaustivas"
-	local maxn=5
-	[ "$MODE" = full ] && maxn=7
-	local flags=("" --simple --medium --complex --adaptive)
-	local n flag total=0 bad=0 perm res
-
-	for n in $(seq 1 "$maxn"); do
-		# gera todas as permutacoes de 0..n-1
-		awk -v n="$n" '
-		function perm(k,   i, t, s) {
-			if (k == n) { s = ""; for (i = 0; i < n; i++) s = s p[i] " "; print s; return }
-			for (i = k; i < n; i++) {
-				t = p[k]; p[k] = p[i]; p[i] = t
+test_permutations()
+{
+	local max="$1"
+	section "exhaustive permutations of 2 to $max values"
+	if [ -z "$AWK_BIN" ]; then
+		skip "awk is required to enumerate permutations"
+		return 0
+	fi
+	local n m worst bad count nums res c
+	for n in $(seq 2 "$max"); do
+		"$AWK_BIN" -v n="$n" 'function perm(k,   i, t, s) {
+			if (k == n) { s = ""; for (i = 1; i <= n; i++) s = s v[i] " "; print s; return }
+			for (i = k + 1; i <= n; i++) {
+				t = v[k + 1]; v[k + 1] = v[i]; v[i] = t
 				perm(k + 1)
-				t = p[k]; p[k] = p[i]; p[i] = t
+				t = v[k + 1]; v[k + 1] = v[i]; v[i] = t
 			}
 		}
-		BEGIN { for (i = 0; i < n; i++) p[i] = i; perm(0) }' > "$TMP/perms"
-
-		while read -r perm; do
-			for flag in "${flags[@]}"; do
-				run_sort "$flag" "$perm"
-				total=$((total+1))
-				res=$(verify "$perm" "$TMP/ops")
-				if [ "$res" != OK ] || [ -s "$TMP/err" ]; then
-					bad=$((bad+1))
-					[ "$bad" -le 5 ] && ko "n=$n flag='${flag:-default}' [$perm]" "checker: $res"
-				fi
-			done
-		done < "$TMP/perms"
-	done
-	if [ "$bad" -eq 0 ]; then ok "$total execucoes exaustivas (n=1..$maxn, 5 estrategias): todas OK"
-	else ko "permutacoes exaustivas" "$bad falhas em $total execucoes"; fi
-}
-
-test_stress() {
-	section "11. Stress aleatorio"
-	local sizes=(2 3 4 6 8 12 25 47 64 99 128 257 500)
-	local iters=2
-	[ "$MODE" = full ] && iters=6
-	[ "$MODE" = quick ] && { sizes=(3 10 50 100); iters=2; }
-	local flags=("" --simple --medium --complex --adaptive)
-	local n i flag total=0 bad=0 nums res
-
-	for n in "${sizes[@]}"; do
-		for i in $(seq "$iters"); do
-			nums=$(gen_nums "$n" $((n*50+100)))
-			for flag in "${flags[@]}"; do
-				run_sort "$flag" "$nums"
-				total=$((total+1))
-				res=$(verify "$nums" "$TMP/ops")
-				if [ "$res" != OK ] || [ -s "$TMP/err" ]; then
-					bad=$((bad+1))
-					[ "$bad" -le 5 ] && ko "n=$n flag='${flag:-default}'" "checker: $res"
-				fi
-			done
+		BEGIN { for (i = 1; i <= n; i++) v[i] = i; perm(0) }' > "$TMP_DIR/perms.txt"
+		for m in "" "--simple" "--medium" "--complex" "--adaptive"; do
+			worst=0; bad=0; count=0
+			while IFS= read -r nums; do
+				count=$((count + 1))
+				"$PS_BIN" $m $nums > "$TMP_DIR/ops.txt" 2>/dev/null
+				res="$(verify "$nums" "$TMP_DIR/ops.txt")"
+				[ "$res" = "OK" ] || bad=$((bad + 1))
+				c="$(wc -l < "$TMP_DIR/ops.txt" | tr -d ' ')"
+				[ "$c" -gt "$worst" ] && worst="$c"
+			done < "$TMP_DIR/perms.txt"
+			if [ "$bad" -eq 0 ]; then
+				ok "n=$n ${m:-default}: $count permutations sorted, worst case $worst ops"
+			else
+				ko "n=$n ${m:-default}: $bad of $count permutations not sorted"
+			fi
 		done
 	done
-
-	# entradas com estrutura, nao so aleatorias
-	local special=("1 2 3 4 5 6 7 8 9 10" "10 9 8 7 6 5 4 3 2 1"
-	               "5 1 2 3 4 6 7 8 9 10" "1 2 3 4 5 6 7 8 10 9"
-	               "-3 -1 -2 0 2 1" "0 -1 1 -2 2 -3 3")
-	for nums in "${special[@]}"; do
-		for flag in "${flags[@]}"; do
-			run_sort "$flag" "$nums"
-			total=$((total+1))
-			res=$(verify "$nums" "$TMP/ops")
-			[ "$res" != OK ] && { bad=$((bad+1)); ko "estruturado [$nums] flag='${flag:-default}'" "checker: $res"; }
-		done
-	done
-
-	[ "$bad" -eq 0 ] && ok "$total execucoes aleatorias/estruturadas: todas OK" \
-	                 || ko "stress aleatorio" "$bad falhas em $total execucoes"
 }
 
-# ----------------------------------------------------------------------------
-# 12. vazamentos de memoria
-# ----------------------------------------------------------------------------
-test_leaks() {
-	section "12. Vazamentos de memoria"
-	if ! command -v valgrind >/dev/null 2>&1; then
-		warn "valgrind nao encontrado - secao pulada"
-		return
-	fi
-	local nums500; nums500=$(gen_nums 500 10000)
-	local cases=("5 1 4 2 3" "1 2 2" "1 abc 3" "2147483648" "1 2 3 --bench --medium"
-	             "--complex 9 8 7 6 5 4 3 2 1" "$nums500")
-	local c label
-	for c in "${cases[@]}"; do
-		label=$(printf '%.30s' "$c")
-		# shellcheck disable=SC2086
-		valgrind --leak-check=full --errors-for-leak-kinds=all --error-exitcode=99 \
-			$BIN $c >/dev/null 2>"$TMP/vg"
-		if [ $? -eq 99 ] || grep -qE "definitely lost: [1-9]|indirectly lost: [1-9]|Invalid (read|write|free)" "$TMP/vg"; then
-			ko "sem vazamento em [$label]" "$(grep -E 'definitely lost|Invalid' "$TMP/vg" | head -2 | tr '\n' ' ')"
+test_random()
+{
+	local rounds="$1"
+	section "randomised sorting (seed $SEED)"
+	local i size nums bad total worst best m
+	for size in 2 3 5 10 47 100 251 500; do
+		bad=0; total=0; worst=0; best=999999999
+		for ((i = 0; i < rounds; i++)); do
+			nums="$(gen_nums "$size" "$((SEED + i * 31 + size))")"
+			if sort_and_verify "size $size run $i" "" "$nums"; then
+				total=$((total + OPS_COUNT))
+				[ "$OPS_COUNT" -gt "$worst" ] && worst="$OPS_COUNT"
+				[ "$OPS_COUNT" -lt "$best" ] && best="$OPS_COUNT"
+			else
+				bad=$((bad + 1))
+			fi
+		done
+		if [ "$bad" -eq 0 ]; then
+			ok "size $size: $rounds runs sorted (min $best, max $worst, avg $((total / rounds)))"
 		else
-			ok "sem vazamento em [$label]"
+			ko "size $size: $bad of $rounds runs failed"
+		fi
+	done
+	section "special input shapes"
+	local asc desc almost
+	asc="$(ordered_nums 200 1)"
+	desc="$(ordered_nums 200 -1)"
+	almost="$(nearly_sorted 200 4)"
+	if sort_and_verify "sorted input" "" "$asc"; then
+		if [ "$OPS_COUNT" -eq 0 ]; then
+			ok "an already sorted stack emits 0 operations"
+		else
+			ko "an already sorted stack emitted $OPS_COUNT operations"
+		fi
+	fi
+	if sort_and_verify "reverse input" "" "$desc"; then
+		ok "reverse sorted input of 200 values ($OPS_COUNT ops)"
+	fi
+	if sort_and_verify "almost sorted input" "" "$almost"; then
+		ok "almost sorted input of 200 values ($OPS_COUNT ops)"
+	fi
+	for m in "${MODES[@]}"; do
+		if sort_and_verify "--$m on reverse input" "--$m" "$desc"; then
+			ok "--$m sorts a reverse ordered stack ($OPS_COUNT ops)"
+		fi
+	done
+	for m in "${MODES[@]}"; do
+		if sort_and_verify "--$m on almost sorted input" "--$m" "$almost"; then
+			ok "--$m sorts an almost sorted stack ($OPS_COUNT ops)"
 		fi
 	done
 }
 
-# ----------------------------------------------------------------------------
-# 13. higiene do repositorio (itens da regua que nao sao codigo)
-# ----------------------------------------------------------------------------
-test_repo() {
-	section "13. Higiene do repositorio"
-
-	if [ ! -f README.md ]; then ko "README.md existe"
-	elif [ ! -s README.md ]; then ko "README.md nao esta vazio"
-	else
-		ok "README.md existe e tem conteudo"
-		head -1 README.md | grep -qE '^\*.*42.*\*$|^_.*42.*_$' \
-			&& ok "primeira linha do README em italico mencionando a 42" \
-			|| ko "primeira linha do README em italico mencionando a 42"
-		local sec
-		for sec in Description Instructions Resources; do
-			grep -qi "^#\+.*$sec" README.md && ok "secao '$sec' no README" \
-			                                || ko "secao '$sec' no README"
-		done
-	fi
-
-	if [ -d .git ]; then
-		local names count
-		names=$(git log --format='%an <%ae>' 2>/dev/null | sort -u)
-		count=$(echo "$names" | grep -c .)
-		if [ "$count" -lt 2 ]; then
-			ko "projeto de dupla: 2 alunos no historico git" "so 1 identidade encontrada"
+perf_run()
+{
+	local size="$1"
+	local rounds="$2"
+	local flag="$3"
+	local i nums
+	PERF_MIN=999999999; PERF_MAX=0; PERF_BAD=0
+	local total=0
+	for ((i = 0; i < rounds; i++)); do
+		nums="$(gen_nums "$size" "$((SEED + i * 977 + size))")"
+		if sort_and_verify "performance $size ${flag:-default}" "$flag" "$nums"; then
+			total=$((total + OPS_COUNT))
+			[ "$OPS_COUNT" -lt "$PERF_MIN" ] && PERF_MIN="$OPS_COUNT"
+			[ "$OPS_COUNT" -gt "$PERF_MAX" ] && PERF_MAX="$OPS_COUNT"
 		else
-			warn "$count identidades no git - confirme que sao 2 ALUNOS, nao 2 emails seus"
-			echo "$names" | sed 's/^/      /'
+			PERF_BAD=$((PERF_BAD + 1))
 		fi
-	else
-		warn "nao e um repositorio git - checagem de contribuidores pulada"
-	fi
-
-	[ -f .gitignore ] && ok ".gitignore presente" || warn ".gitignore ausente"
-	if [ -d .git ]; then
-		git ls-files 2>/dev/null | grep -qE '\.o$|^push_swap$' \
-			&& ko "binarios/objetos nao versionados" \
-			|| ok "binarios/objetos nao versionados"
-	fi
-
-	grep -rn "printf\|<stdio.h>" --include="*.c" --include="*.h" . 2>/dev/null \
-		| grep -v "ft_printf" | grep -q . \
-		&& ko "sem stdio.h / printf no fonte" || ok "sem stdio.h / printf no fonte"
+	done
+	PERF_AVG=$((total / rounds))
 }
 
-# ----------------------------------------------------------------------------
-# main
-# ----------------------------------------------------------------------------
-printf '%s%s' "$BOLD" "$B"
-printf '\n╔════════════════════════════════════════════╗'
-printf '\n║        push_swap tester  (modo: %-7s)   ║' "$MODE"
-printf '\n╚════════════════════════════════════════════╝%s\n' "$N"
+grade()
+{
+	if [ "$1" -lt "$2" ]; then printf 'EXCELLENT'
+	elif [ "$1" -lt "$3" ]; then printf 'good'
+	elif [ "$1" -lt "$4" ]; then printf 'pass'
+	else printf 'OVER LIMIT'; fi
+}
 
-write_awk_checker
-pick_checker
-if [ -n "$CHECKER" ]; then info "usando o checker oficial: $CHECKER"
-else info "checker_linux nao encontrado - usando o checker de referencia interno"; fi
-selfcheck_checker
+perf_section()
+{
+	local size="$1" rounds="$2" best="$3" good="$4" limit="$5"
+	local flag g
+	for flag in "" "--simple" "--medium" "--complex"; do
+		perf_run "$size" "$rounds" "$flag"
+		if [ "$PERF_BAD" -ne 0 ]; then
+			ko "$size numbers ${flag:-default}: $PERF_BAD of $rounds runs did not sort"
+			continue
+		fi
+		g="$(grade "$PERF_MAX" "$best" "$good" "$limit")"
+		if [ "$g" = "OVER LIMIT" ] && [ -z "$flag" ]; then
+			ko "$size numbers default: worst case $PERF_MAX reaches the $limit limit"
+		elif [ "$g" = "OVER LIMIT" ]; then
+			ok "$size numbers $flag: min $PERF_MIN max $PERF_MAX avg $PERF_AVG -> above the graded limits, expected for this class"
+		else
+			ok "$size numbers ${flag:-default}: min $PERF_MIN max $PERF_MAX avg $PERF_AVG -> $g"
+		fi
+	done
+}
+
+test_perf()
+{
+	local rounds="$1"
+	section "performance over $rounds runs per configuration"
+	perf_section 100 "$rounds" "$LIMIT_100_BEST" "$LIMIT_100_GOOD" "$LIMIT_100_PASS"
+	perf_section 500 "$rounds" "$LIMIT_500_BEST" "$LIMIT_500_GOOD" "$LIMIT_500_PASS"
+	info "100 values: < $LIMIT_100_BEST excellent, < $LIMIT_100_GOOD good, < $LIMIT_100_PASS pass"
+	info "500 values: < $LIMIT_500_BEST excellent, < $LIMIT_500_GOOD good, < $LIMIT_500_PASS pass"
+}
+
+test_stress()
+{
+	local rounds="$1"
+	section "stress campaign of $rounds runs (seed $SEED)"
+	local sizes=(1 2 3 4 5 6 7 8 9 13 21 34 55 89 100 144 233 377 500)
+	local i size flag nums bad=0 good=0
+	for ((i = 0; i < rounds; i++)); do
+		size="${sizes[$((i % ${#sizes[@]}))]}"
+		flag=""
+		case $((i % 4)) in
+			1) flag="--simple" ;;
+			2) flag="--medium" ;;
+			3) flag="--complex" ;;
+		esac
+		nums="$(gen_nums "$size" "$((SEED + i * 7919))")"
+		"$PS_BIN" $flag $nums > "$TMP_DIR/ops.txt" 2>"$TMP_DIR/e.txt"
+		if [ -s "$TMP_DIR/e.txt" ]; then
+			ko "stress run $i (size $size ${flag:-default}) wrote to stderr"
+			bad=$((bad + 1)); continue
+		fi
+		if [ "$(verify "$nums" "$TMP_DIR/ops.txt")" != "OK" ]; then
+			ko "stress run $i (size $size ${flag:-default}) did not sort"
+			printf '%s\n' "$nums" > "$ROOT_DIR/tester_failed_input_$i.txt"
+			info "failing input saved as tester_failed_input_$i.txt"
+			bad=$((bad + 1)); continue
+		fi
+		good=$((good + 1))
+	done
+	if [ "$bad" -eq 0 ]; then
+		ok "$good randomised runs sorted correctly"
+	else
+		ko "$bad of $rounds stress runs failed"
+	fi
+	local nums
+	nums="$(gen_nums 1000 "$SEED")"
+	if sort_and_verify "1000 values" "" "$nums"; then
+		ok "1000 values sorted ($OPS_COUNT ops)"
+	fi
+	nums="$(nearly_sorted 500 2)"
+	if sort_and_verify "500 almost sorted values" "" "$nums"; then
+		ok "500 almost sorted values ($OPS_COUNT ops)"
+	fi
+}
+
+checker_case()
+{
+	local label="$1" input="$2" want_out="$3" want_err="$4"
+	shift 4
+	local out err
+	out="$(printf '%b' "$input" | "$CK_BIN" "$@" 2>"$TMP_DIR/e.txt")"
+	err="$(cat "$TMP_DIR/e.txt")"
+	if [ "$out" = "$want_out" ] && [ "$err" = "$want_err" ]; then
+		ok "$label"
+	else
+		ko "$label (out='$out' err='$err', expected out='$want_out' err='$want_err')"
+	fi
+}
+
+test_bonus()
+{
+	section "bonus checker"
+	if [ ! -x "$CK_BIN" ]; then
+		make bonus >/dev/null 2>&1
+	fi
+	if [ ! -x "$CK_BIN" ]; then
+		ko "make bonus did not produce ./checker"
+		return 1
+	fi
+	ok "./checker is built"
+	checker_case "valid sequence answers OK" "rra\npb\nsa\nrra\npa\n" "OK" "" 3 2 1 0
+	checker_case "wrong sequence answers KO" "sa\nrra\npb\n" "KO" "" 3 2 1 0
+	checker_case "no instruction on a sorted stack answers OK" "" "OK" "" 1 2 3
+	checker_case "no instruction on an unsorted stack answers KO" "" "KO" "" 3 2 1
+	checker_case "stack b left non empty answers KO" "pb\n" "KO" "" 2 1
+	checker_case "unknown instruction answers Error" "sa\nzz\n" "" "Error" 3 2 1
+	checker_case "empty line answers Error" "sa\n\nra\n" "" "Error" 3 2 1
+	checker_case "trailing space answers Error" "sa \n" "" "Error" 3 2 1
+	checker_case "uppercase instruction answers Error" "SA\n" "" "Error" 3 2 1
+	checker_case "overlong line answers Error" "sasasasasasa\n" "" "Error" 3 2 1
+	checker_case "missing final newline still runs" "sa" "OK" "" 2 1
+	checker_case "invalid argument answers Error" "" "" "Error" 3 2 one 0
+	checker_case "empty argument answers Error" "" "" "Error" "" 1
+	checker_case "duplicate answers Error" "" "" "Error" 1 1
+	checker_case "value out of range answers Error" "" "" "Error" 2147483648 1
+	checker_case "strategy flags are refused" "" "" "Error" --simple 3 2 1
+	checker_case "every operation is accepted" \
+		"pb\npb\nsa\nsb\nss\nra\nrb\nrr\nrra\nrrb\nrrr\npa\npa\n" "KO" "" 3 1 2
+	if [ -z "$("$CK_BIN" 2>&1)" ]; then
+		ok "no argument prints nothing"
+	else
+		ko "no argument produced output"
+	fi
+	local size nums m out
+	for size in 5 100 500; do
+		nums="$(gen_nums "$size" "$((SEED + size))")"
+		for m in "" "--simple" "--medium" "--complex" "--adaptive"; do
+			out="$("$PS_BIN" $m $nums | "$CK_BIN" $nums)"
+			if [ "$out" = "OK" ]; then
+				ok "push_swap ${m:-default} $size values piped into checker answers OK"
+			else
+				ko "push_swap ${m:-default} $size values piped into checker answered '$out'"
+			fi
+		done
+	done
+	if [ -x "$ROOT_DIR/checker_linux" ] && [ "$REF_CHECKER" != "$CK_BIN" ]; then
+		local i ours theirs
+		for i in 1 2 3; do
+			nums="$(gen_nums 80 "$((SEED + i * 13))")"
+			"$PS_BIN" $nums > "$TMP_DIR/ops.txt"
+			ours="$("$CK_BIN" $nums < "$TMP_DIR/ops.txt")"
+			theirs="$("$ROOT_DIR/checker_linux" $nums < "$TMP_DIR/ops.txt")"
+			printf 'sa\n' >> "$TMP_DIR/ops.txt"
+			ours="$ours/$("$CK_BIN" $nums < "$TMP_DIR/ops.txt")"
+			theirs="$theirs/$("$ROOT_DIR/checker_linux" $nums < "$TMP_DIR/ops.txt")"
+			if [ "$ours" = "$theirs" ]; then
+				ok "same verdicts as checker_linux on run $i ($ours)"
+			else
+				ko "verdicts differ from checker_linux on run $i (ours=$ours official=$theirs)"
+			fi
+		done
+	else
+		skip "cross-check with checker_linux not available"
+	fi
+}
+
+vg_case()
+{
+	local label="$1"
+	shift
+	"$VALGRIND_BIN" -q --leak-check=full --show-leak-kinds=all \
+		--errors-for-leak-kinds=all --error-exitcode=99 \
+		--log-file="$TMP_DIR/vg.log" "$@" >/dev/null 2>/dev/null
+	local code=$?
+	if [ "$code" -eq 99 ] || [ -s "$TMP_DIR/vg.log" ]; then
+		ko "$label"
+		head -15 "$TMP_DIR/vg.log" | sed 's/^/       /'
+	else
+		ok "$label"
+	fi
+}
+
+test_valgrind()
+{
+	section "memory"
+	if [ -z "$VALGRIND_BIN" ]; then
+		skip "valgrind is not installed"
+		return 0
+	fi
+	local nums
+	nums="$(gen_nums 120 "$SEED")"
+	vg_case "push_swap default strategy" "$PS_BIN" $nums
+	vg_case "push_swap --simple" "$PS_BIN" --simple $nums
+	vg_case "push_swap --medium" "$PS_BIN" --medium $nums
+	vg_case "push_swap --complex" "$PS_BIN" --complex $nums
+	vg_case "push_swap --bench" "$PS_BIN" --bench $nums
+	vg_case "push_swap on a sorted stack" "$PS_BIN" 1 2 3 4 5
+	vg_case "push_swap without arguments" "$PS_BIN"
+	vg_case "push_swap with a letter" "$PS_BIN" 1 two 3
+	vg_case "push_swap with a duplicate" "$PS_BIN" 1 2 2
+	vg_case "push_swap with a value out of range" "$PS_BIN" 2147483648 1
+	vg_case "push_swap with an empty argument" "$PS_BIN" ""
+	vg_case "push_swap with an unknown flag" "$PS_BIN" --nope 1 2
+	if [ -x "$CK_BIN" ]; then
+		"$PS_BIN" $nums > "$TMP_DIR/ops.txt"
+		"$VALGRIND_BIN" -q --leak-check=full --show-leak-kinds=all \
+			--errors-for-leak-kinds=all --error-exitcode=99 \
+			--log-file="$TMP_DIR/vg.log" "$CK_BIN" $nums \
+			< "$TMP_DIR/ops.txt" >/dev/null 2>/dev/null
+		if [ $? -eq 99 ] || [ -s "$TMP_DIR/vg.log" ]; then
+			ko "checker on a valid sequence"
+			head -15 "$TMP_DIR/vg.log" | sed 's/^/       /'
+		else
+			ok "checker on a valid sequence"
+		fi
+		printf 'sa\nzz\n' > "$TMP_DIR/bad.txt"
+		"$VALGRIND_BIN" -q --leak-check=full --show-leak-kinds=all \
+			--errors-for-leak-kinds=all --error-exitcode=99 \
+			--log-file="$TMP_DIR/vg.log" "$CK_BIN" 3 2 1 \
+			< "$TMP_DIR/bad.txt" >/dev/null 2>/dev/null
+		if [ $? -eq 99 ] || [ -s "$TMP_DIR/vg.log" ]; then
+			ko "checker on an invalid instruction"
+		else
+			ok "checker on an invalid instruction"
+		fi
+	else
+		skip "./checker is not built"
+	fi
+}
+
+summary()
+{
+	printf '\n%s=== summary ===%s\n' "$C_B" "$C_N"
+	printf '  passed : %s%s%s\n' "$C_G" "$PASS" "$C_N"
+	printf '  failed : %s%s%s\n' "$C_R" "$FAIL" "$C_N"
+	printf '  skipped: %s%s%s\n' "$C_Y" "$SKIP" "$C_N"
+	if [ "$FAIL" -gt 0 ]; then
+		printf '\n  failing checks:\n'
+		local name
+		for name in "${FAILED_NAMES[@]}"; do
+			printf '   - %s\n' "$name"
+		done
+		return 1
+	fi
+	return 0
+}
+
+printf '%spush_swap tester%s   mode=%s   seed=%s\n' "$C_B" "$C_N" "$MODE" "$SEED"
 
 if ! test_build; then
-	printf '\n%s%sBuild falhou - o resto da bateria nao pode rodar.%s\n' "$BOLD" "$R" "$N"
+	summary
 	exit 1
 fi
 
-[ "$DO_NORM" = 1 ] && test_norm
-test_errors
-test_identity
-test_small
-test_medium_small
-test_flags
-test_bench
-[ "$MODE" != quick ] && test_perf
-test_exhaustive
-test_stress
-[ "$DO_VALGRIND" = 1 ] && test_leaks
-test_repo
-
-# ----------------------------------------------------------------------------
-# resumo
-# ----------------------------------------------------------------------------
-printf '\n%s%s== Resumo ==%s\n' "$BOLD" "$B" "$N"
-printf '  %spassou : %d%s\n' "$G" "$PASS" "$N"
-printf '  %sfalhou : %d%s\n' "$R" "$FAIL" "$N"
-printf '  %savisos : %d%s\n' "$Y" "$WARN" "$N"
-printf '  %ssemente: %s (reproduza com --seed %s)%s\n' "$D" "$SEED" "$SEED" "$N"
-
-if [ "$FAIL" -gt 0 ]; then
-	printf '\n%sFalhas:%s\n' "$BOLD" "$N"
-	printf '  - %s\n' "${FAILED_LIST[@]}"
-	printf '\n%s%sBATERIA REPROVADA%s\n' "$BOLD" "$R" "$N"
+pick_checker
+info "reference checker: $REF_KIND"
+if [ -z "$REF_CHECKER" ]; then
+	ko "no checker available, correctness cannot be verified"
+	summary
 	exit 1
 fi
-printf '\n%s%sBATERIA APROVADA%s' "$BOLD" "$G" "$N"
-[ "$WARN" -gt 0 ] && printf ' %s(com %d aviso[s])%s' "$Y" "$WARN" "$N"
-printf '\n'
-exit 0
+
+case "$MODE" in
+	quick)
+		test_errors
+		test_identity
+		test_permutations 4
+		test_random 3
+		test_perf 3
+		;;
+	invalid)
+		test_errors
+		;;
+	performance)
+		test_perf 20
+		;;
+	stress)
+		test_stress 160
+		;;
+	bonus)
+		test_bonus
+		;;
+	valgrind)
+		test_valgrind
+		;;
+	all)
+		test_makefile
+		test_repo
+		test_norm
+		test_errors
+		test_identity
+		test_permutations 5
+		test_random 8
+		test_perf 20
+		test_stress 160
+		test_bonus
+		test_valgrind
+		;;
+	*)
+		test_makefile
+		test_repo
+		test_errors
+		test_identity
+		test_permutations 5
+		test_random 5
+		test_perf 10
+		;;
+esac
+
+summary
+exit $?

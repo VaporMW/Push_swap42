@@ -12,11 +12,11 @@
 
 #include "push_swap.h"
 
-static void	parser_fatal_error(char **dst, t_stack *stack_a)
+void	parser_error_exit(char **arr, t_stack *stack_a)
 {
 	t_stack	*next;
 
-	parser_free(dst);
+	parser_free(arr);
 	while (stack_a)
 	{
 		next = stack_a->next;
@@ -32,9 +32,9 @@ char	**parser_parse_args(char *arg, t_stack *stack_a, t_strategy *opt)
 	char	**dst;
 
 	dst = ft_split(arg, ' ');
-	if (parser_check_fmt_and_flags(dst, opt)
+	if (dst != NULL && parser_check_fmt_and_flags(dst, opt)
 		&& parser_check_dup_and_limits(stack_a, dst))
 		return (dst);
-	parser_fatal_error(dst, stack_a);
+	parser_error_exit(dst, stack_a);
 	return (NULL);
 }

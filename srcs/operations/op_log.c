@@ -16,7 +16,7 @@ void	op_log(t_strategy *opt, int *counter, char *name)
 {
 	(*counter)++;
 	opt->total_ops++;
-	if (opt->count_only)
+	if (opt->is_checker)
 		return ;
 	ft_putstr_fd(name, 1);
 }
